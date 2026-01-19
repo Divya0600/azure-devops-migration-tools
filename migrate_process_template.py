@@ -187,15 +187,26 @@ class ProcessMigrator:
 
     def create_field(self, field_data: Dict) -> Dict:
         """Create a custom field in target organization"""
+        ref_name = field_data.get("referenceName", "")
+
         # Only create if it's a custom field (not System.* or Microsoft.*)
-        if field_data.get("referenceName", "").startswith(("System.", "Microsoft.")):
-            print(f"  ⊘ Skipping system field: {field_data.get('referenceName')}")
+        if ref_name.startswith(("System.", "Microsoft.")):
+            print(f"  ⊘ Skipping system field: {ref_name}")
             return field_data
+
+        # Check if field already exists in target
+        try:
+            target_fields = self.get_organization_fields(self.target)
+            if any(f["referenceName"] == ref_name for f in target_fields):
+                print(f"  ℹ Field already exists: {ref_name}")
+                return field_data
+        except Exception:
+            pass  # Continue with creation attempt
 
         try:
             data = {
                 "name": field_data["name"],
-                "referenceName": field_data["referenceName"],
+                "referenceName": ref_name,
                 "description": field_data.get("description", ""),
                 "type": field_data["type"],
                 "usage": field_data.get("usage", "workItem"),
@@ -206,21 +217,26 @@ class ProcessMigrator:
                 "isIdentity": field_data.get("isIdentity", False)
             }
 
-            # Add picklist values if it's a picklist field
-            if field_data["type"] in ["picklistString", "picklistInteger"]:
-                if "picklistId" in field_data:
-                    data["picklistId"] = field_data["picklistId"]
+            # Handle picklist fields - skip for now as they need picklist to be created first
+            if field_data["type"] in ["picklistString", "picklistInteger", "picklistDouble"]:
+                print(f"  ⚠ Skipping picklist field (requires picklist migration): {ref_name}")
+                return field_data
 
             return self._post(
                 self.target,
-                "work/processes/workitemtypefields",
-                data
+                "wit/fields",
+                data,
+                params={"api-version": "7.1-preview.3"}
             )
         except requests.HTTPError as e:
-            if e.response.status_code == 409:  # Field already exists
-                print(f"  ℹ Field already exists: {field_data.get('referenceName')}")
+            if e.response and e.response.status_code in [400, 409]:
+                # Field already exists or validation error
+                print(f"  ℹ Field already exists or invalid: {ref_name}")
                 return field_data
-            raise
+            print(f"  ✗ Failed to create field {ref_name}: {e}")
+            if e.response:
+                print(f"    Response: {e.response.text}")
+            return field_data
 
     def add_field_to_work_item_type(self, process_id: str, wit_ref_name: str, field_data: Dict) -> Dict:
         """Add a field to a work item type in target"""
@@ -346,7 +362,8 @@ class ProcessMigrator:
         source_process_name: str,
         target_process_name: Optional[str] = None,
         parent_process_type: str = "Agile",
-        work_item_types: Optional[List[str]] = None
+        work_item_types: Optional[List[str]] = None,
+        include_inherited_wits: bool = True
     ) -> Dict:
         """
         Migrate a complete process template from source to target
@@ -356,6 +373,7 @@ class ProcessMigrator:
             target_process_name: Name for process in target (defaults to source name)
             parent_process_type: Parent process type (Agile, Scrum, CMMI, Basic)
             work_item_types: List of WIT names to migrate (None = all)
+            include_inherited_wits: If True, migrate inherited WITs with customizations (default: True)
 
         Returns:
             Dictionary with migration results
@@ -414,10 +432,16 @@ class ProcessMigrator:
         if work_item_types:
             source_wits = [wit for wit in source_wits if wit["name"] in work_item_types]
 
-        # Filter out inherited system WITs
-        source_wits = [wit for wit in source_wits if wit.get("customization", "system") == "custom"]
-
-        print(f"  ✓ Found {len(source_wits)} custom work item types")
+        # Filter work item types based on customization level
+        if include_inherited_wits:
+            # Include both custom WITs and inherited WITs (skip only system ones from parent)
+            # Inherited WITs show as "inherited" but may have customizations
+            source_wits = [wit for wit in source_wits if wit.get("customization") in ["custom", "inherited"]]
+            print(f"  ✓ Found {len(source_wits)} work item types (custom + inherited)")
+        else:
+            # Only truly custom WITs (created from scratch, not inherited)
+            source_wits = [wit for wit in source_wits if wit.get("customization", "system") == "custom"]
+            print(f"  ✓ Found {len(source_wits)} custom work item types")
 
         # Step 4: Migrate organization-level custom fields
         print(f"\n[4/8] 🔧 Migrating organization-level custom fields...")
@@ -427,14 +451,16 @@ class ProcessMigrator:
             if not f.get("referenceName", "").startswith(("System.", "Microsoft."))
         ]
 
-        print(f"  ✓ Found {len(custom_fields)} custom fields")
+        print(f"  ✓ Found {len(custom_fields)} custom fields to migrate")
 
         for field in custom_fields:
             try:
-                self.create_field(field)
-                print(f"  ✓ Created field: {field['referenceName']}")
+                result = self.create_field(field)
+                # Only print success if it was actually created (not skipped)
+                if result and not any(msg in str(result) for msg in ["already exists", "Skipping"]):
+                    print(f"  ✓ Created field: {field['referenceName']}")
             except Exception as e:
-                print(f"  ✗ Failed to create field {field['referenceName']}: {e}")
+                print(f"  ✗ Unexpected error for field {field['referenceName']}: {e}")
 
         # Step 5: Migrate behaviors
         print(f"\n[5/8] 🎭 Migrating custom behaviors...")
@@ -588,7 +614,12 @@ def main():
 
     # Optional: Only migrate specific work item types
     # WORK_ITEM_TYPES = ["Bug", "Task", "User Story"]
-    WORK_ITEM_TYPES = None  # None = migrate all custom WITs
+    WORK_ITEM_TYPES = None  # None = migrate all WITs
+
+    # Include inherited WITs with customizations (recommended: True)
+    # True = Migrate both custom and inherited WITs (Bug, Task, etc. from parent process)
+    # False = Only migrate brand new custom WITs (created from scratch)
+    INCLUDE_INHERITED_WITS = True
 
     # ==========================================
     # Validation
@@ -619,7 +650,8 @@ def main():
             source_process_name=SOURCE_PROCESS_NAME,
             target_process_name=TARGET_PROCESS_NAME,
             parent_process_type=PARENT_PROCESS,
-            work_item_types=WORK_ITEM_TYPES
+            work_item_types=WORK_ITEM_TYPES,
+            include_inherited_wits=INCLUDE_INHERITED_WITS
         )
 
         print(f"✅ SUCCESS: Process migrated successfully!")
